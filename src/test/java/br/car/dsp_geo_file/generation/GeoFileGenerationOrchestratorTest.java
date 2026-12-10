@@ -1,5 +1,6 @@
 package br.car.dsp_geo_file.generation;
 
+import br.car.dsp_geo_file.export.FeatureCutLastUpdate;
 import br.car.dsp_geo_file.export.FeatureTable;
 import br.car.dsp_geo_file.export.FeatureTableResolver;
 import br.car.dsp_geo_file.export.GeneratedGeoFile;
@@ -39,6 +40,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -80,8 +82,37 @@ class GeoFileGenerationOrchestratorTest {
         Instant parsed = Instant.parse(generatedAt);
         assertFalse(parsed.isBefore(before));
         assertFalse(parsed.isAfter(Instant.now().plusSeconds(1)));
+        assertFalse(metadata.getValue().containsKey(GeoFileGenerationOrchestrator.DATA_UPDATED_AT_METADATA));
         assertEquals(1, result.published());
         assertTrue(result.complete());
+    }
+
+    @Test
+    void publish_WritesTheCutLastUpdateOnEveryFormatOfTheTheme() {
+        FeatureCutLastUpdate lastUpdate = lastUpdate("2026-08-18T18:43:48Z");
+        when(themesService.getEnabledThemes()).thenReturn(List.of(theme(List.of("csv", "gpkg"))));
+        when(tableResolver.resolve(any())).thenReturn(new FeatureTable(
+                "dsp.area_of_interest",
+                "id",
+                List.of(new FeatureTable.FeatureColumn("updated_at", "timestamptz"))));
+
+        new GeoFileGenerationOrchestrator(
+                themesService,
+                new GeoFileExporterRegistry(List.of(exporter(new GeneratedGeoFile(new byte[]{1}, 2L)), gpkgExporter())),
+                tableResolver,
+                new TerritoryFeatureFilterBuilder(),
+                new S3ObjectKeyBuilder(),
+                stagingService(),
+                storage,
+                mock(JdbcTemplate.class),
+                lastUpdate,
+                generationLogging()).publish(LEVEL_2, progressWithFiles(2));
+
+        ArgumentCaptor<Map<String, String>> metadata = ArgumentCaptor.forClass(Map.class);
+        verify(storage, times(2)).putFile(anyString(), any(Path.class), anyString(), metadata.capture());
+        assertTrue(metadata.getAllValues().stream().allMatch(values ->
+                "2026-08-18T18:43:48Z".equals(values.get(GeoFileGenerationOrchestrator.DATA_UPDATED_AT_METADATA))));
+        verify(lastUpdate, times(1)).find(any(), any());
     }
 
     @Test
@@ -136,6 +167,7 @@ class GeoFileGenerationOrchestratorTest {
                 stagingService(),
                 storage,
                 mock(JdbcTemplate.class),
+                emptyLastUpdate(),
                 generationLogging()).publish(LEVEL_2, progressWithFiles(1));
 
         assertEquals(1, result.failed());
@@ -157,6 +189,7 @@ class GeoFileGenerationOrchestratorTest {
                 stagingService(),
                 storage,
                 mock(JdbcTemplate.class),
+                emptyLastUpdate(),
                 generationLogging());
 
         var result = orchestrator.publish(LEVEL_2, progressWithFiles(0));
@@ -188,6 +221,7 @@ class GeoFileGenerationOrchestratorTest {
                 stagingService(),
                 storage,
                 mock(JdbcTemplate.class),
+                emptyLastUpdate(),
                 generationLogging());
     }
 
@@ -225,6 +259,16 @@ class GeoFileGenerationOrchestratorTest {
                 null);
     }
 
+    private static FeatureCutLastUpdate emptyLastUpdate() {
+        return lastUpdate(null);
+    }
+
+    private static FeatureCutLastUpdate lastUpdate(String dataUpdatedAt) {
+        FeatureCutLastUpdate lastUpdate = mock(FeatureCutLastUpdate.class);
+        when(lastUpdate.find(any(), any())).thenReturn(Optional.ofNullable(dataUpdatedAt));
+        return lastUpdate;
+    }
+
     /** Fixed-answer CSV exporter: the orchestrator's job is the plumbing, not the bytes. */
     private static GeoFileExporter exporter(GeneratedGeoFile answer) {
         return new GeoFileExporter() {
@@ -241,6 +285,31 @@ class GeoFileGenerationOrchestratorTest {
             @Override
             public String fileExtension() {
                 return "csv";
+            }
+
+            @Override
+            public GeneratedGeoFile generate(GeoFileExportContext context) {
+                return answer;
+            }
+        };
+    }
+
+    private static GeoFileExporter gpkgExporter() {
+        GeneratedGeoFile answer = new GeneratedGeoFile(new byte[]{2}, 2L);
+        return new GeoFileExporter() {
+            @Override
+            public boolean supports(String format) {
+                return "gpkg".equals(format);
+            }
+
+            @Override
+            public String contentType() {
+                return "application/geopackage+sqlite3";
+            }
+
+            @Override
+            public String fileExtension() {
+                return "gpkg";
             }
 
             @Override
