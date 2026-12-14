@@ -99,9 +99,12 @@ class CsvGeoFileExporterTest {
 
         Path target = tempDir.resolve("campinas_area.csv");
         GeneratedGeoFile file = exporter.writeToFile(context(singleRow(row)), target);
+        GeneratedGeoFile generated = exporter.generate(context(singleRow(row)));
 
         assertFalse(file.isEmpty());
-        assertEquals(new String(file.content(), StandardCharsets.UTF_8), Files.readString(target));
+        assertEquals(0, file.content().length);
+        assertEquals(generated.featureCount(), file.featureCount());
+        assertEquals(new String(generated.content(), StandardCharsets.UTF_8), Files.readString(target));
     }
 
     @Test
