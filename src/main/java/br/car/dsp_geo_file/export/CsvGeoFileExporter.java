@@ -96,7 +96,8 @@ public class CsvGeoFileExporter implements GeoFileExporter {
         try (BufferedWriter csv = Files.newBufferedWriter(target, StandardCharsets.UTF_8)) {
             csv.write(header(table));
             csv.write(LINE_SEPARATOR);
-            context.geoTargetJdbcTemplate().query(
+            GeoFeatureCursor.query(
+                    context.geoTargetJdbcTemplate(),
                     selectSql(table, context.filter()),
                     resultSet -> {
                         try {
