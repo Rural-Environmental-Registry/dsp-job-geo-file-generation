@@ -1,10 +1,13 @@
 package br.car.dsp_geo_file.generation;
 
+import br.car.dsp_geo_file.export.FeatureCutLastUpdate;
+import br.car.dsp_geo_file.export.FeatureFilter;
+import br.car.dsp_geo_file.export.FeatureTable;
+import br.car.dsp_geo_file.export.FeatureTableResolver;
+import br.car.dsp_geo_file.export.GeneratedGeoFile;
 import br.car.dsp_geo_file.export.GeoFileExportContext;
 import br.car.dsp_geo_file.export.GeoFileExporter;
 import br.car.dsp_geo_file.export.GeoFileExporterRegistry;
-import br.car.dsp_geo_file.export.FeatureTableResolver;
-import br.car.dsp_geo_file.export.GeneratedGeoFile;
 import br.car.dsp_geo_file.export.TerritoryFeatureFilterBuilder;
 import br.car.dsp_geo_file.storage.ObjectStorageClient;
 import br.car.dsp_geo_file.storage.S3ObjectKeyBuilder;
@@ -24,6 +27,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * For one territory, walks the enabled themes and the formats each theme declares, exports and
@@ -40,6 +44,12 @@ public class GeoFileGenerationOrchestrator {
     /** User-metadata with the PutObject instant; the backend shows it as last file generate. */
     public static final String GENERATED_AT_METADATA = "generated-at";
 
+    /**
+     * User-metadata with the latest {@code updated_at} in the cut.
+     * The backend shows it as last update when the object exists.
+     */
+    public static final String DATA_UPDATED_AT_METADATA = "data-updated-at";
+
     private static final DateTimeFormatter GENERATED_AT_FORMAT = DateTimeFormatter
             .ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'")
             .withZone(ZoneOffset.UTC);
@@ -52,6 +62,7 @@ public class GeoFileGenerationOrchestrator {
     private final LocalStagingService localStagingService;
     private final ObjectStorageClient objectStorageClient;
     private final JdbcTemplate geoTargetJdbcTemplate;
+    private final FeatureCutLastUpdate featureCutLastUpdate;
     private final GeoFileGenerationLogging generationLogging;
 
     public GeoFileGenerationOrchestrator(
@@ -63,6 +74,7 @@ public class GeoFileGenerationOrchestrator {
             LocalStagingService localStagingService,
             ObjectStorageClient objectStorageClient,
             @Qualifier("geoTargetJdbcTemplate") JdbcTemplate geoTargetJdbcTemplate,
+            FeatureCutLastUpdate featureCutLastUpdate,
             GeoFileGenerationLogging generationLogging) {
         this.downloadThemesService = downloadThemesService;
         this.exporterRegistry = exporterRegistry;
@@ -72,6 +84,7 @@ public class GeoFileGenerationOrchestrator {
         this.localStagingService = localStagingService;
         this.objectStorageClient = objectStorageClient;
         this.geoTargetJdbcTemplate = geoTargetJdbcTemplate;
+        this.featureCutLastUpdate = featureCutLastUpdate;
         this.generationLogging = generationLogging;
     }
 
@@ -98,6 +111,7 @@ public class GeoFileGenerationOrchestrator {
         int transientFailures = 0;
         Map<String, Integer> publishedByFormat = new HashMap<>();
         Map<String, Integer> emptiedByFormat = new HashMap<>();
+        Map<String, Optional<String>> dataUpdatedAtByTheme = new HashMap<>();
 
         for (DownloadThemeConfig theme : downloadThemesService.getEnabledThemes()) {
             if (theme.formats() == null) {
@@ -113,7 +127,8 @@ public class GeoFileGenerationOrchestrator {
                 progress.advanceFile();
                 String key = keyBuilder.build(format, territory, theme.code(), exporter.get().fileExtension());
                 try {
-                    PublishOutcome outcome = publishOne(territory, theme, format, exporter.get());
+                    PublishOutcome outcome = publishOne(
+                            territory, theme, format, exporter.get(), dataUpdatedAtByTheme);
                     if (outcome.published) {
                         published++;
                         incrementFormat(publishedByFormat, format);
@@ -158,15 +173,18 @@ public class GeoFileGenerationOrchestrator {
     private PublishOutcome publishOne(Territory territory,
                                         DownloadThemeConfig theme,
                                         String format,
-                                        GeoFileExporter exporter) {
+                                        GeoFileExporter exporter,
+                                        Map<String, Optional<String>> dataUpdatedAtByTheme) {
         String key = keyBuilder.build(format, territory, theme.code(), exporter.fileExtension());
         Path stagingPath = localStagingService.resolvePath(key);
         try {
+            FeatureTable table = featureTableResolver.resolve(theme);
+            FeatureFilter filter = filterBuilder.build(theme, territory);
             GeneratedGeoFile file = exporter.writeToFile(new GeoFileExportContext(
                     territory,
                     theme,
-                    featureTableResolver.resolve(theme),
-                    filterBuilder.build(theme, territory),
+                    table,
+                    filter,
                     geoTargetJdbcTemplate
             ), stagingPath);
 
@@ -178,9 +196,11 @@ public class GeoFileGenerationOrchestrator {
                 return new PublishOutcome(false, 0L);
             }
 
+            Optional<String> dataUpdatedAt = dataUpdatedAtByTheme.computeIfAbsent(
+                    theme.code(), ignored -> featureCutLastUpdate.find(table, filter));
             try {
                 objectStorageClient.putFile(
-                        key, stagingPath, exporter.contentType(), generationMetadata());
+                        key, stagingPath, exporter.contentType(), generationMetadata(dataUpdatedAt));
                 return new PublishOutcome(true, file.featureCount());
             } finally {
                 localStagingService.deleteQuietly(stagingPath);
@@ -195,8 +215,12 @@ public class GeoFileGenerationOrchestrator {
         counts.merge(format, 1, Integer::sum);
     }
 
-    private static Map<String, String> generationMetadata() {
-        return Map.of(GENERATED_AT_METADATA, GENERATED_AT_FORMAT.format(Instant.now()));
+    private static Map<String, String> generationMetadata(Optional<String> dataUpdatedAt) {
+        Map<String, String> metadata = new HashMap<>();
+        metadata.put(GENERATED_AT_METADATA, GENERATED_AT_FORMAT.format(Instant.now()));
+        dataUpdatedAt.filter(value -> !value.isBlank())
+                .ifPresent(value -> metadata.put(DATA_UPDATED_AT_METADATA, value));
+        return Map.copyOf(metadata);
     }
 
     private static String normalize(String format) {

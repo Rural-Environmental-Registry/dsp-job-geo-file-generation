@@ -171,7 +171,8 @@ public class GpkgGeoFileExporter implements GeoFileExporter {
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             RowCallbackHandler handler = resultSet -> bindRow(
                     ps, resultSet, geometry, attributes, headerSrid, conn, count, pending);
-            context.geoTargetJdbcTemplate().query(
+            GeoFeatureCursor.query(
+                    context.geoTargetJdbcTemplate(),
                     selectSql(context.featureTable(), geometry, context.filter()),
                     handler,
                     context.filter().argsArray());
